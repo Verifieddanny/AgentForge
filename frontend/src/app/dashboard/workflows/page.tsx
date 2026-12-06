@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   WorkflowCircle01Icon,
@@ -22,7 +21,6 @@ interface Workflow {
 
 export default function WorkflowsPage() {
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
-  const router = useRouter();
 
   useEffect(() => {
     fetch(api.url("/api/workflows"))
@@ -50,8 +48,7 @@ export default function WorkflowsPage() {
         {workflows.map((wf) => (
           <div
             key={wf.id}
-            onClick={() => router.push(`/dashboard/workflows/${wf.id}`)}
-            className="group rounded-xl border border-white/[0.06] bg-[#0f0f12] p-5 hover:border-white/[0.12] transition-all duration-200 cursor-pointer"
+            className="group rounded-xl border border-white/[0.06] bg-[#0f0f12] p-5 hover:border-white/[0.12] transition-all duration-200"
           >
             <div className="flex items-start justify-between mb-4">
               <div className="flex items-start gap-3">
