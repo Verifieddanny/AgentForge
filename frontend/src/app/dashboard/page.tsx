@@ -12,6 +12,7 @@ import {
   PlayIcon,
   Activity01Icon,
 } from "@hugeicons/core-free-icons";
+import { api } from "@/lib/api";
 
 interface WorkflowSummary {
   id: string;
@@ -53,7 +54,7 @@ export default function DashboardOverview() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetch("http://localhost:8000/api/workflows")
+    fetch(api.url("/api/workflows"))
       .then((r) => r.json())
       .then((data) => {
         setWorkflows(data.workflows || []);
@@ -144,7 +145,7 @@ export default function DashboardOverview() {
                   </a>
                   <button
                     onClick={async () => {
-                      await fetch(`http://localhost:8000/api/workflows/${wf.id}/run`, {
+                      await fetch(api.url(`/api/workflows/${wf.id}/run`), {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({

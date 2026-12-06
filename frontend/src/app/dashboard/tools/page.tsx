@@ -10,6 +10,7 @@ import {
   Database01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
+import { api } from "@/lib/api";
 
 const toolMeta: Record<string, { description: string; category: string; icon: any }> = {
   web_search: {
@@ -48,7 +49,7 @@ export default function ToolsPage() {
   const [tools, setTools] = useState<string[]>([]);
 
   useEffect(() => {
-    fetch("http://localhost:8000/api/tools")
+    fetch(api.url("/api/tools"))
       .then((r) => r.json())
       .then((data) => setTools(data.tools || []))
       .catch(() => {});

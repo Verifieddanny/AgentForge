@@ -6,6 +6,7 @@ import {
   Activity01Icon,
   Delete01Icon,
 } from "@hugeicons/core-free-icons";
+import { api } from "@/lib/api";
 
 interface TraceEvent {
   id: string;
@@ -45,7 +46,7 @@ export default function TracesPage() {
     let ws: WebSocket;
 
     function connect() {
-      ws = new WebSocket("ws://localhost:8000/ws/traces");
+      ws = new WebSocket(api.wsUrl("/ws/traces"));
       ws.onopen = () => setConnected(true);
       ws.onclose = () => {
         setConnected(false);

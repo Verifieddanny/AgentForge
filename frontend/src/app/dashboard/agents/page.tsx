@@ -7,6 +7,7 @@ import {
   Add01Icon,
   AiBrain01Icon,
 } from "@hugeicons/core-free-icons";
+import { api } from "@/lib/api";
 
 interface Agent {
   id: string;
@@ -21,7 +22,7 @@ export default function AgentsPage() {
   const [agents, setAgents] = useState<Agent[]>([]);
 
   useEffect(() => {
-    fetch("http://localhost:8000/api/agents")
+    fetch(api.url("/api/agents"))
       .then((r) => r.json())
       .then((data) => setAgents(data.agents || []))
       .catch(() => {});

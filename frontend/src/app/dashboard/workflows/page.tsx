@@ -7,6 +7,7 @@ import {
   Add01Icon,
   ArrowRight01Icon,
 } from "@hugeicons/core-free-icons";
+import { api } from "@/lib/api";
 
 interface Workflow {
   id: string;
@@ -22,7 +23,7 @@ export default function WorkflowsPage() {
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
 
   useEffect(() => {
-    fetch("http://localhost:8000/api/workflows")
+    fetch(api.url("/api/workflows"))
       .then((r) => r.json())
       .then((data) => setWorkflows(data.workflows || []))
       .catch(() => {});
