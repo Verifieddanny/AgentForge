@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -19,7 +20,9 @@ from ..engine.models import (
     TraceEvent,
     WorkflowDefinition,
 )
+from ..config import settings
 from ..engine.orchestrator import Orchestrator
+from ..engine.resilience import BreakerRegistry, RetryPolicy
 from ..engine.workflow_store import WorkflowStore
 from ..tools.builtin import register_builtin_tools
 
@@ -40,13 +43,34 @@ async def lifespan(app: FastAPI):
     state.store = WorkflowStore()
     state.tool_registry = ToolRegistry()
     register_builtin_tools(state.tool_registry)
-    state.runtime = AgentRuntime(tool_registry=state.tool_registry)
     state.ws_clients = []
+
+    async def runtime_event(run_id, node_id, event_type, data):
+        await state.orchestrator._emit(
+            TraceEvent(workflow_run_id=run_id, node_id=node_id, event_type=event_type, data=data)
+        )
+
+    state.runtime = AgentRuntime(
+        api_key=settings.anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY") or None,
+        tool_registry=state.tool_registry,
+        breakers=BreakerRegistry(
+            failure_threshold=settings.breaker_failure_threshold,
+            recovery_timeout=settings.breaker_recovery_timeout,
+        ),
+        event_sink=runtime_event,
+    )
 
     async def agent_executor(agent_def, context, run_id):
         return await state.runtime.execute(agent_def, context, run_id)
 
-    state.orchestrator = Orchestrator(agent_executor=agent_executor)
+    state.orchestrator = Orchestrator(
+        agent_executor=agent_executor,
+        retry_policy=RetryPolicy(
+            max_attempts=settings.retry_max_attempts,
+            base_delay=settings.retry_base_delay,
+            max_delay=settings.retry_max_delay,
+        ),
+    )
 
     async def broadcast_event(event: TraceEvent):
         data = json.dumps(event.model_dump(), default=str)
@@ -228,6 +252,15 @@ async def list_agents():
 @app.get("/api/tools")
 async def list_tools():
     return {"tools": state.tool_registry.names}
+
+
+@app.get("/api/resilience")
+async def resilience():
+    """Retry policy and live circuit-breaker state for every tool and model."""
+    return {
+        "retry_policy": state.orchestrator.retry_policy.to_dict(),
+        "circuit_breakers": state.runtime.breakers.snapshot(),
+    }
 
 
 # --- WebSocket for real-time traces ---

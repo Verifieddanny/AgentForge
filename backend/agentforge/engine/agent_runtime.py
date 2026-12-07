@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any, Callable
@@ -10,6 +11,7 @@ import anthropic
 import structlog
 
 from .models import AgentDefinition, ToolDefinition
+from .resilience import BreakerRegistry, CircuitBreaker, CircuitState
 
 logger = structlog.get_logger()
 
@@ -37,10 +39,32 @@ class AgentRuntime:
         self,
         api_key: str | None = None,
         tool_registry: ToolRegistry | None = None,
+        breakers: BreakerRegistry | None = None,
+        event_sink: Callable | None = None,
     ):
         self._client = anthropic.AsyncAnthropic(api_key=api_key) if api_key else None
         self._tool_registry = tool_registry or ToolRegistry()
         self._execution_traces: list[dict[str, Any]] = []
+        self.breakers = breakers or BreakerRegistry()
+        # async (run_id, node_id, event_type, data) -> None; streams breaker events to traces
+        self._event_sink = event_sink
+
+    async def _notify(self, run_id: str | None, agent: AgentDefinition, event_type: str,
+                      data: dict[str, Any]) -> None:
+        if self._event_sink and run_id:
+            try:
+                await self._event_sink(run_id, agent.id, event_type, data)
+            except Exception:
+                logger.exception("event_sink_error", event_type=event_type)
+
+    async def _record(self, breaker: CircuitBreaker, ok: bool, run_id: str | None,
+                      agent: AgentDefinition, error: Any = None) -> None:
+        before = breaker.state
+        after = breaker.record_success() if ok else breaker.record_failure(error)
+        if before != after:
+            event = "circuit_opened" if after == CircuitState.OPEN else "circuit_closed"
+            logger.warning(event, breaker=breaker.name, error=str(error) if error else None)
+            await self._notify(run_id, agent, event, breaker.to_dict())
 
     @property
     def tool_registry(self) -> ToolRegistry:
@@ -96,7 +120,16 @@ class AgentRuntime:
             if tools:
                 kwargs["tools"] = tools
 
-            response = await self._client.messages.create(**kwargs)
+            model_breaker = self.breakers.get(f"model:{agent.model}")
+            if not model_breaker.allow():
+                await self._notify(run_id, agent, "circuit_rejected", model_breaker.to_dict())
+                model_breaker.check()  # raises CircuitOpenError: fail fast instead of hammering the API
+            try:
+                response = await self._client.messages.create(**kwargs)
+            except Exception as exc:
+                await self._record(model_breaker, False, run_id, agent, exc)
+                raise
+            await self._record(model_breaker, True, run_id, agent)
             total_tokens += response.usage.input_tokens + response.usage.output_tokens
 
             if response.stop_reason == "end_turn" or response.stop_reason != "tool_use":
@@ -129,19 +162,30 @@ class AgentRuntime:
                     }
 
                     handler = self._tool_registry.get(block.name)
-                    if handler:
+                    breaker = self.breakers.get(f"tool:{block.name}")
+                    if handler and not breaker.allow():
+                        # isolate a tool that keeps failing: tell the agent, don't call it
+                        output = (f"Error: tool '{block.name}' is temporarily disabled after repeated "
+                                  f"failures (circuit open, retry in {breaker.retry_in():.0f}s). "
+                                  "Continue without it.")
+                        tool_call["output"] = output
+                        tool_call["success"] = False
+                        tool_call["circuit_open"] = True
+                        await self._notify(run_id, agent, "circuit_rejected", breaker.to_dict())
+                    elif handler:
                         try:
-                            import asyncio
                             if asyncio.iscoroutinefunction(handler):
                                 output = await handler(**block.input)
                             else:
                                 output = handler(**block.input)
                             tool_call["output"] = output
                             tool_call["success"] = True
+                            await self._record(breaker, True, run_id, agent)
                         except Exception as exc:
                             output = f"Error: {exc}"
                             tool_call["output"] = output
                             tool_call["success"] = False
+                            await self._record(breaker, False, run_id, agent, exc)
                     else:
                         output = f"Tool '{block.name}' not found in registry"
                         tool_call["success"] = False

@@ -20,6 +20,7 @@ from .models import (
     WorkflowRun,
     WorkflowStatus,
 )
+from .resilience import RetryPolicy
 
 logger = structlog.get_logger()
 
@@ -30,10 +31,12 @@ class Orchestrator:
         agent_executor: Callable | None = None,
         max_retries: int = 3,
         retry_delay: float = 1.0,
+        retry_policy: RetryPolicy | None = None,
+        sleep: Callable = asyncio.sleep,
     ):
         self._agent_executor = agent_executor
-        self._max_retries = max_retries
-        self._retry_delay = retry_delay
+        self.retry_policy = retry_policy or RetryPolicy(max_attempts=max_retries, base_delay=retry_delay)
+        self._sleep = sleep
         self._event_handlers: list[Callable] = []
         self._active_runs: dict[str, WorkflowRun] = {}
 
@@ -188,12 +191,12 @@ class Orchestrator:
                     node.config.get("expression", "true"), context
                 )
             elif node.type == NodeType.PARALLEL:
-                result = context.get("results", {})
+                result = dict(context.get("results", {}))  # copy: storing the live dict in itself makes it circular
             elif node.type == NodeType.MERGE:
                 merge_keys = node.config.get("merge_keys", [])
                 result = {k: context["results"].get(k) for k in merge_keys}
             elif node.type == NodeType.OUTPUT:
-                result = context.get("results", {})
+                result = dict(context.get("results", {}))  # copy: storing the live dict in itself makes it circular
             else:
                 result = None
 
@@ -244,38 +247,65 @@ class Orchestrator:
             raise ValueError(f"Agent '{agent_id}' not found in workflow")
 
         agent_def = workflow.agents[agent_id]
+        if not self._agent_executor:
+            return {"message": f"Agent '{agent_def.name}' executed (no executor configured)"}
 
-        for attempt in range(self._max_retries):
+        policy = self.retry_policy
+        for attempt in range(1, policy.max_attempts + 1):
             try:
-                if self._agent_executor:
-                    result = await self._agent_executor(agent_def, context, run.id)
+                result = await self._agent_executor(agent_def, context, run.id)
+            except Exception as exc:
+                retryable = policy.is_retryable(exc)
+                if not retryable or attempt >= policy.max_attempts:
                     await self._emit(
                         TraceEvent(
                             workflow_run_id=run.id,
                             node_id=node.id,
-                            event_type="agent_executed",
+                            event_type="agent_gave_up",
                             data={
                                 "agent": agent_def.name,
-                                "attempt": attempt + 1,
+                                "attempts": attempt,
+                                "retryable": retryable,
+                                "error": str(exc),
                             },
                         )
                     )
-                    return result
-                else:
-                    return {"message": f"Agent '{agent_def.name}' executed (no executor configured)"}
-            except Exception as exc:
-                if attempt < self._max_retries - 1:
-                    await self._emit(
-                        TraceEvent(
-                            workflow_run_id=run.id,
-                            node_id=node.id,
-                            event_type="agent_retry",
-                            data={"attempt": attempt + 1, "error": str(exc)},
-                        )
-                    )
-                    await asyncio.sleep(self._retry_delay * (attempt + 1))
-                else:
                     raise
+                delay = policy.backoff(attempt)
+                run.results[node.id] = TaskResult(
+                    task_id=node.id,
+                    node_id=node.id,
+                    status=TaskStatus.RETRYING,
+                    error=str(exc),
+                )
+                await self._emit(
+                    TraceEvent(
+                        workflow_run_id=run.id,
+                        node_id=node.id,
+                        event_type="agent_retry",
+                        data={
+                            "agent": agent_def.name,
+                            "attempt": attempt,
+                            "next_attempt": attempt + 1,
+                            "max_attempts": policy.max_attempts,
+                            "backoff_ms": round(delay * 1000),
+                            "error": str(exc),
+                        },
+                    )
+                )
+                logger.warning("agent_retry", agent=agent_def.name, attempt=attempt, delay=delay, error=str(exc))
+                await self._sleep(delay)
+                continue
+
+            await self._emit(
+                TraceEvent(
+                    workflow_run_id=run.id,
+                    node_id=node.id,
+                    event_type="agent_executed",
+                    data={"agent": agent_def.name, "attempt": attempt},
+                )
+            )
+            return result
 
     @staticmethod
     def _evaluate_condition(expression: str, context: dict[str, Any]) -> bool:
